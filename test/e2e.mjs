@@ -17,7 +17,7 @@
  */
 import { spawn, execSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -71,8 +71,9 @@ async function fetchJson(url, opts = {}) {
 
 // ------------------------------------------------------------- stub API ---
 // Minimal ruwa stand-in: only what list_sessions needs, plus an auth check
-// proving the gateway forwards ITS server-side token (not the client's).
-const stubState = { seenAuth: null, hits: 0 };
+// proving the gateway forwards ITS server-side token (not the client's),
+// plus the multipart media endpoint the gateway-native send tool posts to.
+const stubState = { seenAuth: null, hits: 0, multipart: null };
 const stub = createServer((req, res) => {
   const u = new URL(req.url ?? "/", STUB_URL);
   stubState.hits++;
@@ -95,6 +96,20 @@ const stub = createServer((req, res) => {
         { id: "test-session-2", label: "Second Session", status: "disconnected" },
       ]),
     );
+    return;
+  }
+  if (/^\/v1\/sessions\/[^/]+\/messages\/media\/multipart$/.test(u.pathname) && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      stubState.multipart = {
+        auth: req.headers.authorization ?? null,
+        ctype: req.headers["content-type"] ?? null,
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      res.writeHead(202, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "msg-stub-1", timestamp: 1700000000, status: "queued" }));
+    });
     return;
   }
   res.writeHead(404, { "Content-Type": "application/json" });
@@ -134,6 +149,10 @@ async function main() {
       RUWA_API_TOKEN: DUMMY_RUWA_TOKEN,
       RUWA_MCP_ENTRY: ruwaMcpEntry,
       GATEWAY_PASSWORD: DUMMY_PASSWORD,
+      // Small cap + isolated download dir so the media-tool checks below
+      // can prove size/traversal rejection cheaply and hermetically.
+      GATEWAY_DOWNLOAD_DIR: path.join(tmpDir, "dl"),
+      GATEWAY_MEDIA_MAX_BYTES: "4096",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -370,8 +389,14 @@ async function main() {
   {
     const { res, json } = await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const names = (json?.result?.tools ?? []).map((t) => t.name);
-    check("tools/list: 200 + 48 tools", res.status === 200 && names.length === 48, `got ${names.length}`);
+    check("tools/list: 200 + 50 tools (48 proxied + 2 gateway-native)", res.status === 200 && names.length === 50, `got ${names.length}`);
     check("tools/list: includes list_sessions + send_text", names.includes("list_sessions") && names.includes("send_text"));
+    check(
+      "tools/list: gateway media tools merged, no duplicate names",
+      names.includes("gateway_send_media") &&
+        names.includes("gateway_download_file") &&
+        new Set(names).size === names.length,
+    );
   }
   {
     const { res, json } = await mcpCall({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_sessions", arguments: {} } });
@@ -390,6 +415,138 @@ async function main() {
     check("concurrent calls with duplicate ids: responses not mixed up", aIsList && bText.includes("test-session-1"));
   }
 
+  // ------------------------------------------- gateway-native media tools ---
+  section("Gateway-native media tools (over HTTP, stub ruwa API)");
+  const dlDir = path.join(tmpDir, "dl");
+  {
+    const { res } = await fetchJson(`${GW_URL}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: {
+          name: "gateway_send_media",
+          arguments: { session_id: "s", to: "1", type: "image", content_base64: "aGk=", mime: "image/png" },
+        },
+      }),
+    });
+    check("gateway tool without token: 401 (same bearer gate as /mcp)", res.status === 401);
+  }
+  {
+    const { res, json } = await mcpCall({
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: {
+        name: "gateway_send_media",
+        arguments: {
+          session_id: "test-session-1",
+          to: "1234567890",
+          type: "image",
+          content_base64: Buffer.from("stub-png-bytes").toString("base64"),
+          mime: "image/png",
+          filename: "pic.png",
+          caption: "hi",
+        },
+      },
+    });
+    const text = json?.result?.content?.[0]?.text ?? "";
+    check("gateway_send_media: 200 + ruwa queued response", res.status === 200 && text.includes("queued") && text.includes("msg-stub-1"), text.slice(0, 200));
+    check(
+      "gateway_send_media: stub saw server-side bearer token + multipart body",
+      stubState.multipart?.auth === `Bearer ${DUMMY_RUWA_TOKEN}` &&
+        (stubState.multipart?.ctype ?? "").includes("multipart/form-data") &&
+        (stubState.multipart?.body ?? "").includes("stub-png-bytes") &&
+        (stubState.multipart?.body ?? "").includes('"to":"1234567890"') &&
+        (stubState.multipart?.body ?? "").includes("pic.png"),
+      `auth=${stubState.multipart?.auth} ctype=${stubState.multipart?.ctype}`,
+    );
+  }
+  async function gatewayCall(id, name, args) {
+    const { json } = await mcpCall({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+    return json?.result;
+  }
+  {
+    const result = await gatewayCall(22, "gateway_send_media", {
+      session_id: "test-session-1",
+      to: "1",
+      type: "image",
+      content_base64: Buffer.alloc(5000, 0x61).toString("base64"),
+      mime: "image/png",
+    });
+    check("gateway_send_media oversize: isError, names the limit", result?.isError === true && (result?.content?.[0]?.text ?? "").includes("limit"));
+  }
+  {
+    const result = await gatewayCall(23, "gateway_send_media", {
+      session_id: "test-session-1",
+      to: "1",
+      type: "image",
+      content_base64: "!!!not-base64!!!",
+      mime: "image/png",
+    });
+    check("gateway_send_media bad base64: isError", result?.isError === true);
+  }
+  {
+    const result = await gatewayCall(24, "gateway_send_media", {
+      session_id: "test-session-1",
+      to: "1",
+      type: "teleport",
+      content_base64: "aGk=",
+      mime: "image/png",
+    });
+    check("gateway_send_media bad type: isError", result?.isError === true);
+  }
+  {
+    const fixture = path.join(dlDir, "ruwa-e2e1.bin");
+    writeFileSync(fixture, Buffer.from("e2e-download-bytes"));
+    const result = await gatewayCall(25, "gateway_download_file", { path: fixture });
+    const data = JSON.parse(result?.content?.[0]?.text ?? "{}");
+    check(
+      "gateway_download_file: base64 round-trip + metadata",
+      result?.isError !== true &&
+        Buffer.from(data.content_base64 ?? "", "base64").toString("utf8") === "e2e-download-bytes" &&
+        data.filename === "ruwa-e2e1.bin" &&
+        data.bytes === 18,
+      result?.content?.[0]?.text?.slice(0, 120),
+    );
+    check("gateway_download_file: temp file removed after read", !existsSync(fixture));
+  }
+  {
+    const trav = await gatewayCall(26, "gateway_download_file", { path: "../../etc/passwd" });
+    check("gateway_download_file traversal: isError", trav?.isError === true);
+    const enc = await gatewayCall(27, "gateway_download_file", { path: "%2e%2e%2fetc%2fpasswd" });
+    check("gateway_download_file encoded traversal: isError", enc?.isError === true);
+  }
+  {
+    const outside = path.join(tmpDir, "ruwa-outside1.bin");
+    writeFileSync(outside, "x");
+    const result = await gatewayCall(28, "gateway_download_file", { path: outside });
+    check("gateway_download_file outside root: isError", result?.isError === true);
+    const wrongPattern = path.join(dlDir, "notes.txt");
+    writeFileSync(wrongPattern, "x");
+    const result2 = await gatewayCall(29, "gateway_download_file", { path: wrongPattern });
+    check("gateway_download_file wrong filename pattern: isError", result2?.isError === true);
+  }
+  {
+    const target = path.join(tmpDir, "secret.bin");
+    writeFileSync(target, "secret");
+    const link = path.join(dlDir, "ruwa-link1.bin");
+    symlinkSync(target, link);
+    const result = await gatewayCall(30, "gateway_download_file", { path: link });
+    check("gateway_download_file symlink escape: isError", result?.isError === true);
+  }
+  {
+    const big = path.join(dlDir, "ruwa-big1.bin");
+    writeFileSync(big, Buffer.alloc(5000, 0x61));
+    const result = await gatewayCall(31, "gateway_download_file", { path: big });
+    check(
+      "gateway_download_file oversize: isError, file left in place",
+      result?.isError === true && existsSync(big),
+    );
+  }
+
   // ------------------------------------------------- MCP via the real SDK ---
   section("MCP via the SDK Streamable HTTP client (connector-style)");
   try {
@@ -401,7 +558,7 @@ async function main() {
     const client = new Client({ name: "e2e-sdk", version: "0.0.0" }, { capabilities: {} });
     await client.connect(transport);
     const tools = await client.listTools();
-    check("SDK client: listTools returns 48 tools", tools.tools.length === 48, `got ${tools.tools.length}`);
+    check("SDK client: listTools returns 50 tools", tools.tools.length === 50, `got ${tools.tools.length}`);
     const called = await client.callTool({ name: "list_sessions", arguments: {} });
     const text = called.content?.[0]?.text ?? "";
     check("SDK client: callTool list_sessions returns stub data", text.includes("test-session-1"));
