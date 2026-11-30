@@ -1,4 +1,6 @@
 import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute } from "node:path";
 import { sha256Hex } from "./util.js";
 
 export interface GatewayConfig {
@@ -20,6 +22,10 @@ export interface GatewayConfig {
   gatewayPasswordHash: string;
   /** Per-request timeout for proxied MCP calls (ms). */
   requestTimeoutMs: number;
+  /** Directory gateway_download_file may read ruwa temp files from. */
+  mediaDownloadDir: string;
+  /** Max decoded bytes for gateway media tools (upload + download). */
+  mediaMaxBytes: number;
 }
 
 function parsePort(raw: string | undefined, fallback: number): number {
@@ -69,6 +75,21 @@ export function loadConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     throw new Error(`REQUEST_TIMEOUT_MS must be a positive integer, got: ${env.REQUEST_TIMEOUT_MS}`);
   }
 
+  const mediaDownloadDir = env.GATEWAY_DOWNLOAD_DIR ?? tmpdir();
+  if (!isAbsolute(mediaDownloadDir)) {
+    throw new Error(`GATEWAY_DOWNLOAD_DIR must be an absolute path, got: ${mediaDownloadDir}`);
+  }
+  const mediaMaxBytes = Number.parseInt(env.GATEWAY_MEDIA_MAX_BYTES ?? String(20 * 1024 * 1024), 10);
+  if (
+    !Number.isInteger(mediaMaxBytes) ||
+    mediaMaxBytes <= 0 ||
+    mediaMaxBytes > 256 * 1024 * 1024
+  ) {
+    throw new Error(
+      `GATEWAY_MEDIA_MAX_BYTES must be a positive integer up to 256MiB, got: ${env.GATEWAY_MEDIA_MAX_BYTES}`,
+    );
+  }
+
   return {
     port,
     publicBaseUrl,
@@ -79,5 +100,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     ruwaMcpEntry,
     gatewayPasswordHash: sha256Hex(gatewayPassword),
     requestTimeoutMs,
+    mediaDownloadDir,
+    mediaMaxBytes,
   };
 }

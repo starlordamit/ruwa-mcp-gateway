@@ -1,22 +1,35 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isJSONRPCRequest, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import {
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+  type JSONRPCMessage,
+} from "@modelcontextprotocol/sdk/types.js";
 import type { GatewayConfig } from "./config.js";
+import {
+  handleGatewayToolCall,
+  isGatewayToolName,
+  maxRequestBodyBytes,
+  mergeToolsList,
+  type MediaToolConfig,
+} from "./mediaTools.js";
 import type { OAuthStore } from "./oauth.js";
 import type { ChildProxy } from "./proxy.js";
 import { readBodyText } from "./util.js";
-
-const MAX_MCP_BODY_BYTES = 10 * 1024 * 1024;
 
 /**
  * POST /mcp — the remote MCP endpoint.
  *
  * Auth runs before the body is read. Authenticated requests are handed to a
  * fresh stateless StreamableHTTPServerTransport (per HTTP request, as the SDK
- * documents for stateless mode), whose messages are forwarded to the shared
- * ruwa-mcp child via the proxy. The transport resolves the HTTP response as
- * JSON once every forwarded request has its response; the proxy's timeout
- * guarantees a request always gets an answer, so no HTTP request can hang.
+ * documents for stateless mode). Most messages are forwarded to the shared
+ * ruwa-mcp child via the proxy; two cases are handled in the gateway itself
+ * (still behind the same bearer check — there is no other route to them):
+ * `tools/list` responses gain the gateway-native media tools, and
+ * `tools/call` for a `gateway_*` tool is answered locally. The transport
+ * resolves the HTTP response as JSON once every forwarded request has its
+ * response; the proxy's timeout guarantees a request always gets an answer,
+ * so no HTTP request can hang.
  */
 export async function handleMcp(
   req: IncomingMessage,
@@ -24,6 +37,7 @@ export async function handleMcp(
   cfg: GatewayConfig,
   store: OAuthStore,
   proxy: ChildProxy,
+  media: MediaToolConfig,
 ): Promise<void> {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -63,7 +77,10 @@ export async function handleMcp(
 
   let text: string;
   try {
-    text = await readBodyText(req, MAX_MCP_BODY_BYTES);
+    // The body cap must admit the largest legitimate media call: base64
+    // inflates decoded bytes by 4/3, plus JSON overhead. See
+    // maxRequestBodyBytes: the floor stays 10MB for non-media traffic.
+    text = await readBodyText(req, maxRequestBodyBytes(cfg.mediaMaxBytes));
   } catch {
     res.writeHead(413, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "payload_too_large" }));
@@ -91,11 +108,11 @@ export async function handleMcp(
   transport.onerror = (err) => console.error(`[mcp] transport error: ${err.message}`);
   transport.onmessage = (message: JSONRPCMessage) => {
     // Deliberately fire-and-forget: the transport resolves the HTTP response
-    // when send() delivers every pending response. proxy.forward() always
-    // settles (timeout included), so every request is answered exactly once.
+    // when send() delivers every pending response. dispatch() always
+    // settles (proxy timeout included), so every request is answered once.
     void (async () => {
       try {
-        const response = await proxy.forward(message);
+        const response = await dispatchMessage(message, proxy, media);
         if (response !== undefined) await transport.send(response);
       } catch (err) {
         if (isJSONRPCRequest(message)) {
@@ -122,4 +139,55 @@ export async function handleMcp(
       res.end(JSON.stringify({ error: "internal_error" }));
     }
   }
+}
+
+/**
+ * Route one JSON-RPC message. Returns the response message, or undefined
+ * for notifications / client responses (nothing to send back).
+ *
+ * Gateway-native handling (tools/list merge, gateway_* tools/call) happens
+ * here, after the bearer check in handleMcp — never for unauthenticated
+ * requests. Everything else is forwarded to the ruwa-mcp child untouched.
+ */
+async function dispatchMessage(
+  message: JSONRPCMessage,
+  proxy: ChildProxy,
+  media: MediaToolConfig,
+): Promise<JSONRPCMessage | undefined> {
+  if (isJSONRPCRequest(message)) {
+    if (message.method === "tools/list") {
+      const response = await proxy.forward(message);
+      if (response !== undefined && isJSONRPCResultResponse(response)) {
+        const result = response.result as { tools?: unknown };
+        return {
+          ...response,
+          result: {
+            ...result,
+            tools: mergeToolsList(result.tools, (name) =>
+              console.error(`[mcp] gateway tool name collision, dropping gateway tool: ${name}`),
+            ),
+          },
+        } as JSONRPCMessage;
+      }
+      return response;
+    }
+
+    if (message.method === "tools/call") {
+      const params = message.params as { name?: unknown; arguments?: unknown } | undefined;
+      const name = params?.name;
+      if (isGatewayToolName(name)) {
+        const result = await handleGatewayToolCall(media, name, params?.arguments);
+        return { jsonrpc: "2.0", id: message.id, result } as JSONRPCMessage;
+      }
+      if (typeof name === "string" && name.startsWith("gateway_")) {
+        return {
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32602, message: `Unknown gateway tool: ${name}` },
+        } as JSONRPCMessage;
+      }
+    }
+  }
+  const forwarded = await proxy.forward(message);
+  return forwarded;
 }

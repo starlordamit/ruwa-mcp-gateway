@@ -11,8 +11,10 @@
  * Single user: one password gate, in-memory token stores, full tool scope.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdir } from "node:fs/promises";
 import { loadConfig } from "./config.js";
 import { handleMcp } from "./mcpHandler.js";
+import type { MediaToolConfig } from "./mediaTools.js";
 import {
   OAuthStore,
   authorizationServerMetadata,
@@ -37,6 +39,17 @@ const proxy = new ChildProxy({
   timeoutMs: cfg.requestTimeoutMs,
   onLog: (message) => console.error(`[child] ${message}`),
 });
+// Gateway-native media tools talk to the ruwa HTTP API directly (multipart
+// upload) and read the child's temp files (download bridge). They run only
+// behind the /mcp bearer check. The child inherits the process environment,
+// so RUWA_MODEL_CACHE_DIR set on the container reaches ruwa-mcp's search.
+const media: MediaToolConfig = {
+  ruwaBaseUrl: cfg.ruwaBaseUrl,
+  ruwaApiToken: cfg.ruwaApiToken,
+  downloadDir: cfg.mediaDownloadDir,
+  maxMediaBytes: cfg.mediaMaxBytes,
+  requestTimeoutMs: cfg.requestTimeoutMs,
+};
 
 function clientIp(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? "unknown";
@@ -105,7 +118,7 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     return;
   }
   if (path === "/mcp") {
-    await handleMcp(req, res, cfg, store, proxy);
+    await handleMcp(req, res, cfg, store, proxy, media);
     return;
   }
   sendJson(res, 404, { error: "not_found" });
@@ -136,8 +149,19 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 // Fail fast if the ruwa-mcp child cannot spawn, so a bad RUWA_MCP_ENTRY is
 // caught at deploy time instead of on the first client request.
 await proxy.start();
+// Best-effort: make sure the download bridge directory exists. A failure
+// here must not take the gateway down — download_file calls will surface
+// the problem per-call instead.
+await mkdir(cfg.mediaDownloadDir, { recursive: true }).catch((err: unknown) => {
+  console.error(
+    `[gateway] could not create download dir ${cfg.mediaDownloadDir}: ${err instanceof Error ? err.message : String(err)}`,
+  );
+});
 server.listen(cfg.port, () => {
   console.error(`[gateway] listening on port ${cfg.port}`);
   console.error(`[gateway] MCP endpoint: ${cfg.mcpUrl}`);
   console.error(`[gateway] ruwa API: ${cfg.ruwaBaseUrl} (token held server-side)`);
+  console.error(
+    `[gateway] media tools: download dir ${cfg.mediaDownloadDir}, max ${cfg.mediaMaxBytes} bytes`,
+  );
 });
