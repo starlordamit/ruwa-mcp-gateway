@@ -15,7 +15,7 @@ RUN apt-get update \
 WORKDIR /tmp/ruwa-src
 RUN git clone https://github.com/oqva-digital/ruwa.git . \
   && git checkout --detach ${RUWA_COMMIT} \
-  && cp -r mcp /app/ruwa-mcp \
+  && mkdir -p /app && cp -r mcp /app/ruwa-mcp \
   && rm -rf /tmp/ruwa-src
 
 WORKDIR /app/ruwa-mcp
