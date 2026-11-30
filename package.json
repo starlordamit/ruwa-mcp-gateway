@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "test": "npm run build && node test/e2e.mjs"
+    "test": "npm run build && node test/e2e.mjs && node test/unit.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0"

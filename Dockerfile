@@ -19,9 +19,25 @@ RUN git clone https://github.com/oqva-digital/ruwa.git . \
   && rm -rf /tmp/ruwa-src
 
 WORKDIR /app/ruwa-mcp
+# NOTE on ordering: `npm run setup-search` installs the OPTIONAL embedding
+# runtime (@huggingface/transformers) with `npm install --no-save` and
+# pre-downloads the default embedding model (~200MB) into
+# RUWA_MODEL_CACHE_DIR. It MUST run AFTER `npm prune --omit=dev`: prune
+# removes packages that are not in package.json, so running setup-search
+# first would have the runtime deleted again. The model cache is pinned to
+# /app/ruwa-models (shared by build and run via the ENV below) because the
+# default cache lives under $HOME, and the build runs as root while the
+# container runs as USER node — without the pin, the child would look in
+# /home/node and re-download (or fail) at first search. Files are re-owned
+# to node so the runtime user can read them (and write a lazy-download
+# fallback). The embedding dependency is lazy-imported by ruwa-mcp, so no
+# rebuild is needed after setup-search.
 RUN npm ci --no-audit --no-fund \
   && npm run build \
-  && npm prune --omit=dev
+  && npm prune --omit=dev \
+  && RUWA_MODEL_CACHE_DIR=/app/ruwa-models npm run setup-search \
+  && chown -R node:node /app/ruwa-models \
+  && chmod -R a+rX /app/ruwa-models
 
 # --- gateway -----------------------------------------------------------------
 WORKDIR /app/gateway
@@ -33,10 +49,16 @@ RUN npm run build && npm prune --omit=dev
 
 ENV NODE_ENV=production \
   PORT=8080 \
-  RUWA_MCP_ENTRY=/app/ruwa-mcp/dist/index.js
+  RUWA_MCP_ENTRY=/app/ruwa-mcp/dist/index.js \
+  RUWA_MODEL_CACHE_DIR=/app/ruwa-models
 # RUWA_API_TOKEN, GATEWAY_PASSWORD and PUBLIC_BASE_URL are REQUIRED at run
 # time (the gateway refuses to start without them). RUWA_BASE_URL must point
 # at the ruwa API as reachable from this container (see README).
+# RUWA_MODEL_CACHE_DIR is inherited by the ruwa-mcp child (the gateway
+# spawns it with the container environment), so semantic search finds the
+# model baked into the image. The search INDEX itself is not baked in: it
+# is written at run time under the child's home cache and is lost on
+# redeploy — run reindex_conversations after each deploy (see README).
 
 EXPOSE 8080
 USER node
